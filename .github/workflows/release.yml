@@ -53,8 +53,8 @@ jobs:
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
 
-      - name: Prepare signing
-        id: signing
+      - name: Check signing secrets
+        id: signing_mode
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -68,32 +68,68 @@ jobs:
               echo "::error title=Incomplete signing secrets::KEYSTORE_BASE64 is set, but KEYSTORE_PASSWORD, KEY_ALIAS or KEY_PASSWORD is missing. Add all four secrets or remove all four."
               exit 1
             fi
-            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/release.keystore"
-            echo "keystore_path=$RUNNER_TEMP/release.keystore" >> "$GITHUB_OUTPUT"
             echo "mode=release" >> "$GITHUB_OUTPUT"
             echo "Signing: custom release keystore from GitHub Secrets."
           else
             if [[ -n "${KEYSTORE_PASSWORD:-}" || -n "${KEY_ALIAS:-}" || -n "${KEY_PASSWORD:-}" ]]; then
               echo "::warning title=Partial signing secrets::KEYSTORE_BASE64 is missing, so the other signing secrets are ignored."
             fi
-            echo "keystore_path=" >> "$GITHUB_OUTPUT"
             echo "mode=debug-fallback" >> "$GITHUB_OUTPUT"
             echo "::warning title=Debug signing fallback::No KEYSTORE_BASE64 secret found. The APK/AAB will be signed with the CI debug key. See README -> Release signing for production signing."
           fi
 
       - name: Cache fallback debug keystore
-        if: steps.signing.outputs.mode != 'release'
+        if: steps.signing_mode.outputs.mode != 'release'
         uses: actions/cache@v4
         with:
-          path: ~/.android/debug.keystore
-          key: debug-keystore-${{ github.repository_id }}
+          path: .ci-signing/debug.keystore
+          key: fallback-debug-keystore-v1-${{ github.repository_id }}
+
+      - name: Prepare signing
+        id: signing
+        env:
+          SIGNING_MODE: ${{ steps.signing_mode.outputs.mode }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$SIGNING_MODE" == "release" ]]; then
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/release.keystore"
+            {
+              echo "keystore_path=$RUNNER_TEMP/release.keystore"
+              echo "keystore_password=${KEYSTORE_PASSWORD}"
+              echo "key_alias=${KEY_ALIAS}"
+              echo "key_password=${KEY_PASSWORD}"
+            } >> "$GITHUB_OUTPUT"
+          else
+            KEYSTORE_PATH="${GITHUB_WORKSPACE}/.ci-signing/debug.keystore"
+            mkdir -p "$(dirname "$KEYSTORE_PATH")"
+            if [[ ! -f "$KEYSTORE_PATH" ]]; then
+              keytool -genkeypair -keystore "$KEYSTORE_PATH" \
+                -storepass android -keypass android \
+                -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+              echo "Generated a new fallback debug keystore (it will be cached for future runs)."
+            else
+              echo "Using the cached fallback debug keystore."
+            fi
+            {
+              echo "keystore_path=$KEYSTORE_PATH"
+              echo "keystore_password=android"
+              echo "key_alias=androiddebugkey"
+              echo "key_password=android"
+            } >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Build release APK + AAB
         env:
           ANDROID_KEYSTORE_FILE: ${{ steps.signing.outputs.keystore_path }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ steps.signing.outputs.keystore_password }}
+          ANDROID_KEY_ALIAS: ${{ steps.signing.outputs.key_alias }}
+          ANDROID_KEY_PASSWORD: ${{ steps.signing.outputs.key_password }}
         run: ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
 
       - name: Verify APK identity and signature
@@ -191,7 +227,7 @@ jobs:
           TAG: ${{ steps.config.outputs.tag }}
           APK_NAME: ${{ steps.assets.outputs.apk_name }}
           AAB_NAME: ${{ steps.assets.outputs.aab_name }}
-          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          SIGNING_MODE: ${{ steps.signing_mode.outputs.mode }}
           OVERWRITE: ${{ inputs.overwrite_existing }}
         run: |
           set -euo pipefail
@@ -276,7 +312,7 @@ jobs:
           ASSET_BASE: ${{ steps.config.outputs.asset_base }}
           APK_NAME: ${{ steps.assets.outputs.apk_name }}
           AAB_NAME: ${{ steps.assets.outputs.aab_name }}
-          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          SIGNING_MODE: ${{ steps.signing_mode.outputs.mode }}
           DRY_RUN: ${{ inputs.dry_run }}
           RELEASE_URL: ${{ steps.publish.outputs.release_url }}
         run: |

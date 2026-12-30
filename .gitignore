@@ -25,6 +25,7 @@ dist/
 *.jks
 *.keystore
 keystore.properties
+.ci-signing/
 
 # OS
 .DS_Store
