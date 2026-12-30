@@ -84,14 +84,18 @@ The workflow supports two signing modes:
 | Mode | When it is used | Good for |
 |---|---|---|
 | **Release keystore** | All four signing secrets exist in the repository | Google Play and production releases |
-| **CI debug key** | No signing secrets are configured | Testing and sideloading an APK straight away |
+| **Fallback debug key** | No signing secrets are configured (for example a fresh fork) | Testing and sideloading an APK straight away |
 
-**Out of the box** the workflow works without any setup: it falls back to a
-debug key (cached per repository so repeat builds usually stay installable over
-each other). Release notes clearly mark these builds. Google Play will **not**
-accept an app signed with a debug key.
+When all four signing secrets exist, the workflow signs the APK and AAB with
+that key. If they are missing, it still works without any setup: it generates a
+fallback debug keystore once and caches it per repository, so repeat builds stay
+installable over each other. Release notes clearly mark those fallback builds,
+and Google Play will **not** accept an app signed with a debug key.
 
-### Add your own release key (recommended for production)
+Signing secrets are already configured on this repository. To rotate the key,
+or to set up a fresh fork with your own key, follow the steps below.
+
+### Add or replace your release key
 
 Create a keystore once and keep it safe. If you lose it, you cannot update an app
 that was published with it.
