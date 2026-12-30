@@ -99,13 +99,11 @@ if (!startUrlValue.matches(Regex("^https?://\\S+$"))) {
 }
 
 val versionCodeValue = cfg("version_code", "1")
-val versionCodeLong = versionCodeValue.toLongOrNull()
-if (versionCodeLong == null || versionCodeLong !in 1..2_100_000_000L) {
-    failConfig(
+val versionCodeInt: Int = versionCodeValue.toIntOrNull()?.takeIf { it in 1..2_100_000_000 }
+    ?: failConfig(
         "version_code = \"$versionCodeValue\" must be a whole number between 1 and 2100000000.\n" +
             "    Increase it by at least 1 every time you publish an update."
     )
-}
 
 val versionNameValue = cfg("version_name", "1.0.0")
 if (!versionNameValue.matches(Regex("^[0-9]+\\.[0-9]+(\\.[0-9]+)*([+-][0-9A-Za-z.-]+)?$"))) {
@@ -264,7 +262,7 @@ android {
         applicationId = appIdValue
         minSdk = 26
         targetSdk = 35
-        versionCode = versionCodeLong.toInt()
+        versionCode = versionCodeInt
         versionName = versionNameValue
 
         resourceConfigurations += listOf("en")
