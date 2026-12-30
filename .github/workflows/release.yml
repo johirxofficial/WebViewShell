@@ -1,0 +1,309 @@
+name: Release Android App
+
+# One-click release:
+#   Actions -> Release Android App -> Run workflow
+#
+# It reads app-config.properties, builds a signed release APK + AAB, verifies
+# them, and publishes a GitHub Release named "<app_name> v<version_name>".
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run - build and verify only, do not publish a release"
+        required: false
+        default: false
+        type: boolean
+      overwrite_existing:
+        description: "Replace an existing release/tag if this version already exists"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, sign and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Read app-config.properties
+        id: config
+        run: bash .github/scripts/read-config.sh
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Prepare signing
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "${KEYSTORE_BASE64:-}" ]]; then
+            if [[ -z "${KEYSTORE_PASSWORD:-}" || -z "${KEY_ALIAS:-}" || -z "${KEY_PASSWORD:-}" ]]; then
+              echo "::error title=Incomplete signing secrets::KEYSTORE_BASE64 is set, but KEYSTORE_PASSWORD, KEY_ALIAS or KEY_PASSWORD is missing. Add all four secrets or remove all four."
+              exit 1
+            fi
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/release.keystore"
+            echo "keystore_path=$RUNNER_TEMP/release.keystore" >> "$GITHUB_OUTPUT"
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+            echo "Signing: custom release keystore from GitHub Secrets."
+          else
+            if [[ -n "${KEYSTORE_PASSWORD:-}" || -n "${KEY_ALIAS:-}" || -n "${KEY_PASSWORD:-}" ]]; then
+              echo "::warning title=Partial signing secrets::KEYSTORE_BASE64 is missing, so the other signing secrets are ignored."
+            fi
+            echo "keystore_path=" >> "$GITHUB_OUTPUT"
+            echo "mode=debug-fallback" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Debug signing fallback::No KEYSTORE_BASE64 secret found. The APK/AAB will be signed with the CI debug key. See README -> Release signing for production signing."
+          fi
+
+      - name: Cache fallback debug keystore
+        if: steps.signing.outputs.mode != 'release'
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-${{ github.repository_id }}
+
+      - name: Build release APK + AAB
+        env:
+          ANDROID_KEYSTORE_FILE: ${{ steps.signing.outputs.keystore_path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
+
+      - name: Verify APK identity and signature
+        env:
+          APP_NAME: ${{ steps.config.outputs.app_name }}
+          APP_ID: ${{ steps.config.outputs.app_id }}
+          VERSION_NAME: ${{ steps.config.outputs.version_name }}
+          VERSION_CODE: ${{ steps.config.outputs.version_code }}
+        run: |
+          set -euo pipefail
+
+          APK="$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' | sort | head -n 1)"
+          AAB="$(find app/build/outputs/bundle/release -maxdepth 1 -type f -name '*.aab' | sort | head -n 1)"
+          if [[ -z "$APK" || ! -f "$APK" ]]; then
+            echo "::error::Release APK was not produced."
+            exit 1
+          fi
+          if [[ -z "$AAB" || ! -f "$AAB" ]]; then
+            echo "::error::Release AAB was not produced."
+            exit 1
+          fi
+          echo "APK: $APK"
+          echo "AAB: $AAB"
+
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          BUILD_TOOLS="$(find "$SDK_DIR/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          BADGING="$("$BUILD_TOOLS/aapt2" dump badging "$APK")"
+
+          PKG_NAME="$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)"
+          PKG_VC="$(printf '%s\n' "$BADGING" | sed -n "s/^package: .*versionCode='\([^']*\)'.*/\1/p" | head -n 1)"
+          PKG_VN="$(printf '%s\n' "$BADGING" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
+          LABEL="$(printf '%s\n' "$BADGING" | sed -n "s/^application-label:'\(.*\)'$/\1/p" | head -n 1)"
+          echo "APK package=${PKG_NAME} versionCode=${PKG_VC} versionName=${PKG_VN} label=${LABEL}"
+
+          [[ "$PKG_NAME" == "$APP_ID" ]] || { echo "::error::app_id mismatch: APK has ${PKG_NAME}, expected ${APP_ID}"; exit 1; }
+          [[ "$PKG_VC" == "$VERSION_CODE" ]] || { echo "::error::version_code mismatch: APK has ${PKG_VC}, expected ${VERSION_CODE}"; exit 1; }
+          [[ "$PKG_VN" == "$VERSION_NAME" ]] || { echo "::error::version_name mismatch: APK has ${PKG_VN}, expected ${VERSION_NAME}"; exit 1; }
+
+          ESCAPED_LABEL="$(printf '%s' "$APP_NAME" | sed "s/'/\\\\'/g")"
+          if [[ "$LABEL" != "$APP_NAME" && "$LABEL" != "$ESCAPED_LABEL" ]]; then
+            echo "::error::app_name mismatch: APK has '${LABEL}', expected '${APP_NAME}'"
+            exit 1
+          fi
+
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          echo "Release APK identity, config values and signature verified."
+
+          printf '%s\n' "$APK" > "$RUNNER_TEMP/apk_path"
+          printf '%s\n' "$AAB" > "$RUNNER_TEMP/aab_path"
+
+      - name: Collect release assets
+        id: assets
+        env:
+          ASSET_BASE: ${{ steps.config.outputs.asset_base }}
+          VERSION_NAME: ${{ steps.config.outputs.version_name }}
+        run: |
+          set -euo pipefail
+
+          APK_NAME="${ASSET_BASE}-${VERSION_NAME}.apk"
+          AAB_NAME="${ASSET_BASE}-${VERSION_NAME}.aab"
+
+          rm -rf dist
+          mkdir -p dist
+          cp "$(cat "$RUNNER_TEMP/apk_path")" "dist/${APK_NAME}"
+          cp "$(cat "$RUNNER_TEMP/aab_path")" "dist/${AAB_NAME}"
+          (cd dist && sha256sum *.apk *.aab > SHA256SUMS.txt)
+
+          ls -lh dist
+          cat dist/SHA256SUMS.txt
+
+          {
+            echo "apk_name=${APK_NAME}"
+            echo "aab_name=${AAB_NAME}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.config.outputs.asset_base }}-${{ steps.config.outputs.version_name }}-release
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        id: publish
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          APP_NAME: ${{ steps.config.outputs.app_name }}
+          APP_ID: ${{ steps.config.outputs.app_id }}
+          START_URL: ${{ steps.config.outputs.start_url }}
+          VERSION_NAME: ${{ steps.config.outputs.version_name }}
+          VERSION_CODE: ${{ steps.config.outputs.version_code }}
+          TAG: ${{ steps.config.outputs.tag }}
+          APK_NAME: ${{ steps.assets.outputs.apk_name }}
+          AAB_NAME: ${{ steps.assets.outputs.aab_name }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          OVERWRITE: ${{ inputs.overwrite_existing }}
+        run: |
+          set -euo pipefail
+
+          SIGNING_NOTE=""
+          if [[ "$SIGNING_MODE" == "release" ]]; then
+            SIGNING_LABEL="Your release keystore (GitHub Secrets)"
+          else
+            SIGNING_LABEL="CI debug key (fallback)"
+            SIGNING_NOTE=$'\n> **Signing note:** This build is signed with the workflow fallback debug key. It works for testing and sideloading, but Google Play will not accept it. Add the four signing secrets (see README -> Release signing) to sign with your own release keystore.\n'
+          fi
+
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          # ${APP_NAME} v${VERSION_NAME}
+
+          **${APP_NAME}** is ready to install.
+          ${SIGNING_NOTE}
+          - **Version:** ${VERSION_NAME} (build ${VERSION_CODE})
+          - **Package:** ${APP_ID}
+          - **Start page:** ${START_URL}
+          - **Minimum Android:** 8.0 (API 26)
+          - **Signing:** ${SIGNING_LABEL}
+          - **Built from:** commit ${SHORT_SHA}
+
+          ## Downloads
+
+          - **${APK_NAME}** - download and install this directly on an Android phone.
+          - **${AAB_NAME}** - upload this to Google Play Console as an App Bundle.
+          - **SHA256SUMS.txt** - checksums to verify the downloads.
+
+          ## Install on Android
+
+          1. Download the APK to your phone.
+          2. Open it and allow "Install unknown apps" if Android asks.
+          3. Open **${APP_NAME}**.
+
+          Built automatically by GitHub Actions from \`app-config.properties\`.
+          EOF
+
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            if [[ "$OVERWRITE" != "true" ]]; then
+              echo "::error title=Release already exists::Release ${TAG} already exists. Increase version_name and version_code in app-config.properties, or run the workflow with overwrite_existing=true."
+              exit 1
+            fi
+            echo "Replacing existing release ${TAG} (overwrite_existing=true)..."
+            gh release delete "$TAG" --repo "$GH_REPO" --yes --cleanup-tag
+          fi
+
+          if gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            if [[ "$OVERWRITE" != "true" ]]; then
+              echo "::error title=Tag already exists::Tag ${TAG} already exists without a release. Increase version_name, delete the tag, or run the workflow with overwrite_existing=true."
+              exit 1
+            fi
+            echo "Deleting existing tag ${TAG} (overwrite_existing=true)..."
+            gh api -X DELETE "repos/${GH_REPO}/git/refs/tags/${TAG}" >/dev/null
+          fi
+
+          RELEASE_FLAGS=()
+          case "$VERSION_NAME" in
+            *-*) RELEASE_FLAGS+=(--prerelease) ;;
+            *)   RELEASE_FLAGS+=(--latest) ;;
+          esac
+
+          gh release create "$TAG" dist/* \
+            --repo "$GH_REPO" \
+            --target "$GITHUB_SHA" \
+            --title "${APP_NAME} v${VERSION_NAME}" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            "${RELEASE_FLAGS[@]}"
+
+          echo "release_url=${GITHUB_SERVER_URL}/${GH_REPO}/releases/tag/${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Published ${APP_NAME} v${VERSION_NAME} -> ${GITHUB_SERVER_URL}/${GH_REPO}/releases/tag/${TAG}"
+
+      - name: Write job summary
+        if: success()
+        env:
+          APP_NAME: ${{ steps.config.outputs.app_name }}
+          APP_ID: ${{ steps.config.outputs.app_id }}
+          VERSION_NAME: ${{ steps.config.outputs.version_name }}
+          VERSION_CODE: ${{ steps.config.outputs.version_code }}
+          ASSET_BASE: ${{ steps.config.outputs.asset_base }}
+          APK_NAME: ${{ steps.assets.outputs.apk_name }}
+          AAB_NAME: ${{ steps.assets.outputs.aab_name }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          RELEASE_URL: ${{ steps.publish.outputs.release_url }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$SIGNING_MODE" == "release" ]]; then
+            SIGNING_LABEL="Release keystore (GitHub Secrets)"
+          else
+            SIGNING_LABEL="CI debug key (fallback)"
+          fi
+
+          if [[ "$DRY_RUN" == "true" ]]; then
+            RELEASE_STATUS="Dry run - nothing was published"
+          else
+            RELEASE_STATUS="[${RELEASE_URL}](${RELEASE_URL})"
+          fi
+
+          {
+            echo "## ${APP_NAME} v${VERSION_NAME}"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Package | \`${APP_ID}\` |"
+            echo "| Version | ${VERSION_NAME} (build ${VERSION_CODE}) |"
+            echo "| Signing | ${SIGNING_LABEL} |"
+            echo "| APK | \`${APK_NAME}\` |"
+            echo "| AAB | \`${AAB_NAME}\` |"
+            echo "| Workflow artifact | \`${ASSET_BASE}-${VERSION_NAME}-release\` |"
+            echo "| Release | ${RELEASE_STATUS} |"
+          } >> "$GITHUB_STEP_SUMMARY"

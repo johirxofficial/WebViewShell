@@ -51,7 +51,7 @@ import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
  * - Audio keeps playing in the background (configurable).
  * - File uploads, downloads, camera/mic (WebRTC) and geolocation all work.
  *
- * The start URL and behaviour switches live in res/values/app_config.xml.
+ * The start URL and behaviour switches live in app-config.properties.
  */
 class MainActivity : AppCompatActivity() {
 
