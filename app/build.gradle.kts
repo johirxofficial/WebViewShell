@@ -106,10 +106,10 @@ val versionCodeInt: Int = versionCodeValue.toIntOrNull()?.takeIf { it in 1..2_10
     )
 
 val versionNameValue = cfg("version_name", "1.0.0")
-if (!versionNameValue.matches(Regex("^[0-9]+\\.[0-9]+(\\.[0-9]+)*([+-][0-9A-Za-z.-]+)?$"))) {
+if (!versionNameValue.matches(Regex("^[0-9]+\\.[0-9]+(\\.[0-9]+)*(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$"))) {
     failConfig(
         "version_name = \"$versionNameValue\" is not valid.\n" +
-            "    Use a version like 1.0.0 or 2.1.3 (numbers and dots, no leading \"v\", no spaces)."
+            "    Use a version like 1.0.0 or 2.0.0-beta.1 (no leading \"v\", no spaces)."
     )
 }
 

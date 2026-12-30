@@ -67,8 +67,9 @@ Both options are off by default, so a normal run publishes immediately.
 
 - `version_code` — positive whole number. **Increase it for every release**
   (Play Store rejects an update with the same or lower code).
-- `version_name` — numbers and dots such as `1.0.0`, `2.3.1` or
+- `version_name` — a semantic version such as `1.0.0`, `2.3.1` or
   `2.0.0-beta.1`. Do **not** add a leading `v`; the tag is created as `v2.0.0`.
+  Pre-release names (anything with `-`) are published as GitHub pre-releases.
 - Every published version gets its own tag and release. If `v2.0.0` already
   exists, update `version_name` (e.g. `2.0.1`) and `version_code` before running
   again.

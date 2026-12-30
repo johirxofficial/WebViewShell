@@ -47,8 +47,8 @@ if (( ${#VERSION_CODE} > 10 )) || (( VERSION_CODE > 2100000000 )); then
   fail "version_code = \"$VERSION_CODE\" must be between 1 and 2100000000."
 fi
 
-[[ "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)*([+-][0-9A-Za-z.-]+)?$ ]] ||
-  fail "version_name = \"$VERSION_NAME\" is not valid. Use a version like 1.0.0 (no leading \"v\", no spaces)."
+[[ "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)*(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] ||
+  fail "version_name = \"$VERSION_NAME\" is not valid. Use a version like 1.0.0 or 2.0.0-beta.1 (no leading \"v\", no spaces)."
 
 # Safe file name prefix for release assets, e.g. "My App" -> "My-App".
 ASSET_BASE="$(printf '%s' "$APP_NAME" | LC_ALL=C sed -E 's/[^A-Za-z0-9._-]+/-/g; s/^[^A-Za-z0-9]+//; s/[^A-Za-z0-9]+$//')"
